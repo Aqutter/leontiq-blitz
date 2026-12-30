@@ -1868,9 +1868,12 @@ impl Node {
     /// `oof_containing_block` for a hoisted out-of-flow box, otherwise the
     /// `layout_parent`.
     pub fn containing_block(&self) -> Option<NodeId> {
+        // LEONTIQ PATCH: 隱藏中的元素（display:none）不會重新排版，它記著的外層區塊可能已經被重建而不存在；
+        // 這時當成沒有外層區塊，呼叫的地方就不會拿到失效的編號而當掉
         self.oof_containing_block
             .get()
             .or_else(|| self.layout_parent.get())
+            .filter(|id| self.tree().get(*id).is_some())
     }
 
     /// Computes the Document-relative coordinates of the `Node`

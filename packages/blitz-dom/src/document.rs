@@ -3212,7 +3212,8 @@ impl BaseDocument {
         let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
         let mut current = Some(node_id);
         while let Some(id) = current {
-            let node = &self.nodes[id];
+            // LEONTIQ PATCH: 隱藏中的元素（display:none）記著的外層區塊可能已經被重建而不存在了，這時就停在這裡，不要當掉
+            let Some(node) = self.nodes.get(id) else { break };
             pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
             pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
             current = node.containing_block();
