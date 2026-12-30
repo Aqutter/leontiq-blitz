@@ -34,6 +34,8 @@ pub(crate) struct TextSelectionEndpoints {
 pub struct TextInputData {
     /// The editor holding the input's value, selection and text layout
     pub editor: Box<TextEditor<TextBrush>>,
+    /// LEONTIQ PATCH: the laid-out `placeholder` attribute, with the same styles as `editor`
+    placeholder: Option<Box<TextEditor<TextBrush>>>,
     wrap_width: Option<f32>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
@@ -61,6 +63,7 @@ impl TextInputData {
         let editor = Box::new(TextEditor::new(16.0));
         Self {
             editor,
+            placeholder: None,
             wrap_width: None,
             is_multiline,
             scroll_offset: 0.0,
@@ -114,17 +117,73 @@ impl TextInputData {
     }
 
     pub(crate) fn set_scale(&mut self, scale: f32) {
-        self.editor.set_scale(scale);
-        if let Some(width) = self.wrap_width {
-            self.editor.set_width(Some(width * scale));
+        for editor in self.editors_mut() {
+            editor.set_scale(scale);
         }
+        if let Some(width) = self.wrap_width {
+            for editor in self.editors_mut() {
+                editor.set_width(Some(width * scale));
+            }
+        }
+    }
+
+    fn editors_mut(&mut self) -> impl Iterator<Item = &mut Box<TextEditor<TextBrush>>> {
+        std::iter::once(&mut self.editor).chain(self.placeholder.as_mut())
+    }
+
+    /// Lay out the value and the placeholder.
+    pub(crate) fn refresh_layouts(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+    ) {
+        for editor in self.editors_mut() {
+            editor.refresh_layout(font_ctx, layout_ctx);
+        }
+    }
+
+    pub(crate) fn placeholder_mut(&mut self) -> Option<&mut Box<TextEditor<TextBrush>>> {
+        self.placeholder.as_mut()
+    }
+
+    /// Set the `placeholder` text, keeping any styles that it already has.
+    pub(crate) fn set_placeholder(&mut self, text: Option<&str>) {
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            self.placeholder = None;
+            return;
+        };
+        if self.placeholder.is_none() {
+            let mut editor = Box::new(TextEditor::new(16.0));
+            *editor.edit_styles() = self.editor.edit_styles().clone();
+            editor.set_scale(self.editor.scale());
+            let scale = self.editor.scale();
+            editor.set_width(self.wrap_width.map(|width| width * scale));
+            self.placeholder = Some(editor);
+        }
+        // Line breaks are only shown in a textarea
+        let text = if self.is_multiline {
+            text.replace("\r\n", "\n")
+        } else {
+            text.replace(['\r', '\n'], "")
+        };
+        self.placeholder.as_mut().unwrap().set_text(&text);
+    }
+
+    /// The placeholder's layout, if it is showing: there is no value and no IME preedit text.
+    pub fn shown_placeholder(&self) -> Option<&parley::Layout<TextBrush>> {
+        self.placeholder
+            .as_ref()
+            .filter(|_| self.editor.displayed_text().is_empty())?
+            .try_layout()
     }
 
     /// Sets the editor's wrap width in CSS pixels.
     pub(crate) fn set_wrap_width(&mut self, width: Option<f32>) {
         self.wrap_width = width;
-        self.editor
-            .set_width(width.map(|width| width * self.editor.scale()));
+        let width = width.map(|width| width * self.editor.scale());
+        for editor in self.editors_mut() {
+            editor.set_width(width);
+        }
     }
 
     /// Returns the CSS-pixel offset that centers a single line in the content box.

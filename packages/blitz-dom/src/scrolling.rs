@@ -9,7 +9,7 @@ use blitz_traits::time::Timestamp;
 use style::values::computed::Overflow;
 use stylo_taffy::CopyStyleGetters;
 
-use crate::events::{DragMode, WheelGesture};
+use crate::events::{DragMode, KeyScroll, PAGE_FRACTION, WheelGesture};
 use crate::util::Point;
 use crate::{BaseDocument, Node};
 
@@ -612,6 +612,58 @@ impl BaseDocument {
             interrupt_animation: false,
             timestamp: self.frame_time(),
         })
+    }
+
+    /// LEONTIQ PATCH: scroll the nearest scroller which has room in the key's direction.
+    pub(crate) fn scroll_by_key(
+        &mut self,
+        start: Option<NodeId>,
+        key: KeyScroll,
+        timestamp: Timestamp,
+    ) -> bool {
+        const LINE: f64 = 40.0; // as in Chrome
+        let mut next = Some(start.map_or(ScrollTarget::Viewport, ScrollTarget::Node));
+        while let Some(target) = next {
+            let target = self.canonical_scroll_target(target);
+            let (current, min, max) = self.scroll_state(target, false);
+            let height = match target {
+                ScrollTarget::Node(id) => self
+                    .nodes
+                    .get(id)
+                    .map_or(0.0, |node| node.final_layout().size.height as f64),
+                ScrollTarget::Viewport => {
+                    self.viewport.window_size.1 as f64 / self.viewport.scale() as f64
+                }
+            };
+            let mut end = current;
+            match key {
+                KeyScroll::LineX(sign) => end.x += sign * LINE,
+                KeyScroll::LineY(sign) => end.y += sign * LINE,
+                KeyScroll::Page(sign) => end.y += sign * height * PAGE_FRACTION,
+                KeyScroll::Document(sign) => end.y = if sign < 0.0 { min.y } else { max.y },
+            }
+            end.x = end.x.clamp(min.x, max.x);
+            end.y = end.y.clamp(min.y, max.y);
+            if end != current {
+                return self.scroll(ScrollRequest {
+                    target,
+                    amount: ScrollAmount::To(end),
+                    overflow: ScrollOverflow::Clamp,
+                    source: ScrollSource::User,
+                    behavior: ScrollBehavior::Instant,
+                    interrupt_animation: true,
+                    timestamp,
+                });
+            }
+            let contains = self.contains_scroll(target);
+            if matches!(key, KeyScroll::LineX(_)) && contains.x
+                || !matches!(key, KeyScroll::LineX(_)) && contains.y
+            {
+                return false;
+            }
+            next = self.next_scroller_in_chain(target);
+        }
+        false
     }
 
     /// Scroll by a user-facing delta, chaining unconsumed scroll to ancestors.

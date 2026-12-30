@@ -530,6 +530,11 @@ pub(crate) fn handle_pointerdown(
             content_box_offset,
             scroll,
         } => {
+            // LEONTIQ PATCH: a finger places the caret on release (see `handle_pointerup`), so that
+            // panning which starts on an input neither focuses it nor opens the keyboard
+            if event.is_finger() && !doc.finger_released {
+                return;
+            }
             // Clear general text selection when focusing a text input
             doc.clear_text_selection();
 
@@ -618,7 +623,17 @@ pub(crate) fn handle_pointerup(
         match event.button {
             MouseEventButton::Main => {
                 if event.is_finger() {
-                    doc.focus_nearest_focussable_ancestor_at(target, timestamp);
+                    if doc.nodes[target]
+                        .element_data()
+                        .is_some_and(|el| el.text_input_data().is_some())
+                    {
+                        doc.finger_released = true;
+                        handle_pointerdown(doc, target, event, timestamp);
+                        doc.finger_released = false;
+                        doc.drag_mode = DragMode::None;
+                    } else {
+                        doc.focus_nearest_focussable_ancestor_at(target, timestamp);
+                    }
                 }
                 doc.queue_ua_event(target, DomEventData::Click(event.clone()), timestamp);
             }

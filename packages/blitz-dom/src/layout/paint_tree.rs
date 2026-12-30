@@ -66,6 +66,47 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
     position
 }
 
+/// LEONTIQ PATCH: the boxes strictly between `painter_id` and `child_id` which clip their overflow,
+/// outermost first, with the offset of their border box from that of `painter_id`. A child painted
+/// by an ancestor of its containing block escapes these boxes' own clips, so its painter has to
+/// apply them.
+pub fn escaped_clippers(
+    tree: &NodeTree,
+    painter_id: NodeId,
+    child_id: NodeId,
+) -> Vec<(NodeId, Point<f32>)> {
+    use style::values::computed::Overflow;
+    let mut chain = Vec::new();
+    let mut current = tree.get(child_id).and_then(|child| child.containing_block());
+    while let Some(id) = current {
+        if id == painter_id {
+            break;
+        }
+        let Some(node) = tree.get(id) else { break };
+        chain.push(node);
+        current = node.containing_block();
+    }
+    let mut origin = Point::<f32>::ZERO;
+    let mut clippers = Vec::new();
+    for node in chain.into_iter().rev() {
+        let location = node.final_layout().location;
+        origin.x += location.x;
+        origin.y += location.y;
+        if !node.is_root_element()
+            && node.primary_styles().is_some_and(|style| {
+                style.clone_overflow_x() != Overflow::Visible
+                    || style.clone_overflow_y() != Overflow::Visible
+            })
+        {
+            clippers.push((node.id, origin));
+        }
+        let scroll = *node.scroll_offset();
+        origin.x -= scroll.x as f32;
+        origin.y -= scroll.y as f32;
+    }
+    clippers
+}
+
 /// A child with a z_index that is hoisted up to it's containing Stacking Context for paint purposes
 #[derive(Debug, Clone)]
 pub struct HoistedPaintChild {

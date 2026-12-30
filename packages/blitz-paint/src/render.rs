@@ -585,6 +585,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
 
+        // PATCH（原生畫面）：標了 data-native-view 的元素不畫自己的內容，改成把它的外框範圍「擦成透明」，
+        // 讓核心畫面下層的原生元件透出來。之後才畫的內容（疊在上面的網頁元素）不受影響。
+        if node.attr(blitz_dom::LocalName::from("data-native-view")).is_some() {
+            let hole = cx.frame.border_box_path();
+            scene.push_layer(Fill::NonZero, peniko::Compose::DestOut, 1.0, cx.transform, &hole, None, None);
+            scene.fill(Fill::NonZero, cx.transform, peniko::Color::BLACK, None, &hole, AntiAliasing::default());
+            scene.pop_layer();
+            return;
+        }
+
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
         // scrolled out of view is culled rather than drawn and clipped away. The box used
@@ -1162,6 +1172,30 @@ impl ElementCx<'_, '_> {
                 self.node.id,
                 &mut draw_text_context,
             );
+
+            // LEONTIQ PATCH: `placeholder`
+            if let Some(placeholder) = input_data.shown_placeholder() {
+                let color = self.context.dom.placeholder_style(self.node.id).map_or(
+                    Color::from_rgb8(0x75, 0x75, 0x75), // Chrome's default
+                    |style| {
+                        let color = style.get_inherited_text().color.as_srgb_color();
+                        color.multiply_alpha(style.get_effects().opacity)
+                    },
+                );
+                crate::text::stroke_text(
+                    scene,
+                    placeholder.lines(),
+                    self.context.dom,
+                    transform,
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override: Some(color),
+                        hint: self.visual_zoom == 1.0,
+                    },
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            }
         }
     }
 
@@ -1231,6 +1265,8 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
+        let mut clips = EscapedClips::default();
+
         // Negative z_index hoisted nodes
 
         if let Some(hoisted) = &self.node.stacking_context {
@@ -1240,6 +1276,8 @@ impl ElementCx<'_, '_> {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
+                let clip_rect =
+                    clips.enter(self, scene, hoisted_child.node_id, parent_style_transform, clip_rect);
                 self.render_node(
                     scene,
                     hoisted_child.node_id,
@@ -1273,6 +1311,8 @@ impl ElementCx<'_, '_> {
                 } else {
                     parent_style_transform
                 };
+                let clip_rect =
+                    clips.enter(self, scene, *child_id, parent_style_transform, clip_rect);
                 self.render_node(scene, *child_id, child_transform, clip_rect);
             }
         }
@@ -1285,6 +1325,8 @@ impl ElementCx<'_, '_> {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
+                let clip_rect =
+                    clips.enter(self, scene, hoisted_child.node_id, parent_style_transform, clip_rect);
                 self.render_node(
                     scene,
                     hoisted_child.node_id,
@@ -1293,6 +1335,7 @@ impl ElementCx<'_, '_> {
                 );
             }
         }
+        clips.close(self, scene);
     }
 
     #[cfg(feature = "svg")]
@@ -1587,6 +1630,70 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
 /// Far enough past any viewport that an unclipped axis never clips, and small enough
 /// that f32 path coordinates keep the clipped edges exact.
 const UNCLIPPED_REACH: f64 = 1.0e6;
+
+/// LEONTIQ PATCH: clips of the boxes a hoisted or lifted child escaped by being painted by an
+/// ancestor (see [`blitz_dom::escaped_clippers`]). Layers stay open across consecutive children
+/// with the same clips.
+#[derive(Default)]
+struct EscapedClips {
+    chain: Vec<NodeId>,
+    layers: usize,
+    /// Intersection of the clips in screen coordinates, for culling
+    rect: Option<Rect>,
+}
+
+impl EscapedClips {
+    /// Set up the clips for `child_id`, returning `clip_rect` narrowed by them.
+    fn enter(
+        &mut self,
+        cx: &ElementCx<'_, '_>,
+        scene: &mut impl PaintScene,
+        child_id: NodeId,
+        painter_transform: Affine,
+        clip_rect: Rect,
+    ) -> Rect {
+        let painter = cx.context;
+        let tree = painter.dom.as_ref().tree();
+        let clippers = blitz_dom::escaped_clippers(tree, cx.node.id, child_id);
+        if !clippers.iter().map(|(id, _)| id).eq(self.chain.iter()) {
+            self.close(cx, scene);
+            for (id, origin) in clippers {
+                let node = &tree[id];
+                let Some(styles) = node.primary_styles() else {
+                    continue;
+                };
+                let frame = create_css_rect(&styles, node.final_layout(), cx.scale);
+                let shape = overflow_clip_shape(&frame, painter.clipped_axes(node, &styles));
+                let transform = painter_transform.pre_translate(Vec2 {
+                    x: origin.x as f64 * cx.scale,
+                    y: origin.y as f64 * cx.scale,
+                });
+                let screen = Affine::translate((-painter.initial_x, -painter.initial_y)) * transform;
+                let bounds = screen.transform_rect_bbox(shape.bounding_box());
+                self.rect = Some(self.rect.map_or(bounds, |rect| rect.intersect(bounds)));
+                self.layers += painter.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    BlendMode::default(),
+                    1.0,
+                    transform,
+                    &shape,
+                    None,
+                    None,
+                ) as usize;
+                self.chain.push(id);
+            }
+        }
+        self.rect.map_or(clip_rect, |rect| rect.intersect(clip_rect))
+    }
+
+    fn close(&mut self, cx: &ElementCx<'_, '_>, scene: &mut impl PaintScene) {
+        for _ in 0..self.layers {
+            cx.context.layer_manager.maybe_pop_layer(scene, true);
+        }
+        *self = Self::default();
+    }
+}
 
 /// The overflow clip shape of a frame: its padding box, opened out along any axis
 /// that does not clip.

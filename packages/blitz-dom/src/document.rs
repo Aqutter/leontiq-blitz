@@ -276,6 +276,8 @@ pub struct BaseDocument {
     /// last [`resolve`](Self::resolve_frame), to be applied (coalesced into a single
     /// device rebuild) at the start of the next resolve.
     pub(crate) pending_device_changes: DeviceChanges,
+    /// LEONTIQ PATCH: set while a lifted finger performs its deferred press on a text input
+    pub(crate) finger_released: bool,
     /// Document-wide work for the next [`resolve`](Self::resolve_frame).
     pub(crate) flags: DocumentFlags,
     /// Strategy for Stylo's style traversal during `resolve`.
@@ -571,6 +573,7 @@ impl BaseDocument {
             viewport,
             media_type,
             pending_device_changes: DeviceChanges::empty(),
+            finger_released: false,
             flags: DocumentFlags::empty(),
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
@@ -859,6 +862,15 @@ impl BaseDocument {
 
     pub fn get_node(&self, node_id: NodeId) -> Option<&Node> {
         self.nodes.get(node_id)
+    }
+
+    /// LEONTIQ PATCH: 把一塊像素當成這個元素的圖片內容（`<canvas>` 用）。尺寸沒變時只需要重畫
+    pub fn set_raster_image(&mut self, node_id: NodeId, width: u32, height: u32, data: std::sync::Arc<Vec<u8>>) {
+        let Some(node) = self.nodes.get_mut(node_id) else { return };
+        let Some(element) = node.element_data_mut() else { return };
+        let same = element.raster_image_data().is_some_and(|i| i.width == width && i.height == height);
+        element.special_data = SpecialElementData::Image(Box::new(ImageData::Raster(RasterImageData::new(width, height, data))));
+        if same { node.insert_damage(style::selector_parser::RestyleDamage::REPAINT); } else { node.clear_layout_cache(); node.insert_damage(ALL_DAMAGE); }
     }
 
     pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
@@ -2771,6 +2783,19 @@ impl BaseDocument {
         self.queue_device_changes(changes);
     }
 
+    /// LEONTIQ PATCH: update `env(safe-area-inset-*)` (top, right, bottom, left in CSS px).
+    pub fn set_safe_area_insets(&mut self, insets: [f32; 4]) {
+        let mut changed = false;
+        for (slot, v) in style::device::servo::SAFE_AREA_INSETS.iter().zip(insets) {
+            let v = v.to_bits();
+            changed |= slot.swap(v, std::sync::atomic::Ordering::Relaxed) != v;
+        }
+        if let Some(root_id) = self.try_root_element().map(|el| el.id).filter(|_| changed) {
+            self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
+            self.shell_provider.request_redraw();
+        }
+    }
+
     /// Returns the current CSS media type used to evaluate `@media` rules.
     pub fn media_type(&self) -> &MediaType {
         &self.media_type
@@ -2887,6 +2912,25 @@ impl BaseDocument {
     /// Frame time relative to the document origin, so animation state survives a clock rebase.
     pub(crate) fn frame_elapsed(&self) -> Duration {
         self.frame_time - self.time_origin
+    }
+
+    /// LEONTIQ PATCH: the `::placeholder` style of a text input, or `None` if no rule matches.
+    ///
+    /// Computed on demand: it is only needed while the input is empty and on screen.
+    pub fn placeholder_style(&self, node_id: NodeId) -> Option<ServoArc<ComputedValues>> {
+        let node = self.nodes.get(node_id)?;
+        let parent_style = node.primary_styles()?;
+        let guard = self.guard.read();
+        self.stylist
+            .lazily_compute_pseudo_element_style::<crate::stylo::BlitzNode>(
+                &StylesheetGuards::same(&guard),
+                BlitzNode(node),
+                &style::selector_parser::PseudoElement::Placeholder,
+                style::stylist::RuleInclusion::All,
+                &parent_style,
+                true,
+                None,
+            )
     }
 
     pub fn is_animating(&self) -> bool {
@@ -3368,11 +3412,77 @@ impl BaseDocument {
             if text_input.selection_endpoints() != previous {
                 self.queue_selectionchange(node_id, self.frame_time());
             }
+            self.flush_placeholder_shown(node_id);
         }
     }
 
     /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
     /// remains visible within the input's content box.
+    /// LEONTIQ PATCH: update `:placeholder-shown` after a text input's text changed.
+    pub(crate) fn flush_placeholder_shown(&mut self, node_id: NodeId) {
+        let changed = self
+            .nodes
+            .get(node_id)
+            .and_then(|node| node.element_data())
+            .is_some_and(|el| {
+                el.placeholder_is_shown() != el.element_state.contains(ElementState::PLACEHOLDER_SHOWN)
+            });
+        if !changed {
+            return;
+        }
+        self.snapshot_node_and(node_id, ElementState::PLACEHOLDER_SHOWN, |node| {
+            if let Some(el) = node.element_data_mut() {
+                el.flush_placeholder_state();
+            }
+            node.mark_ancestors_dirty();
+        });
+        self.shell_provider.request_redraw();
+    }
+
+    /// LEONTIQ PATCH: select a range of a text input's value, in UTF-16 code units clamped to the
+    /// value, as `setSelectionRange()` does. Returns whether the node is a text input.
+    pub fn set_text_input_selection(
+        &mut self,
+        node_id: NodeId,
+        start: usize,
+        end: usize,
+        backward: bool,
+    ) -> bool {
+        let Some(input) = self
+            .nodes
+            .get(node_id)
+            .and_then(|node| node.element_data()?.text_input_data())
+        else {
+            return false;
+        };
+        let text = input.editor.raw_text();
+        // An offset inside a surrogate pair selects to the end of the character
+        let to_utf8 = |offset: usize| {
+            let mut units = 0;
+            text.char_indices()
+                .find(|(_, c)| {
+                    let reached = units >= offset;
+                    units += c.len_utf16();
+                    reached
+                })
+                .map_or(text.len(), |(index, _)| index)
+        };
+        let (start, end) = (to_utf8(start.min(end)), to_utf8(end));
+        let (anchor, focus) = if backward { (end, start) } else { (start, end) };
+        let previous = input.selection_endpoints();
+        self.with_text_input(node_id, |mut driver| driver.select_byte_range(anchor, focus));
+        self.clamp_text_input_scroll(node_id);
+
+        let input = self.nodes[node_id].element_data().unwrap();
+        let input = input.text_input_data().unwrap();
+        if input.selection_endpoints() != previous {
+            let data = DomEventData::Select(input.selection_data());
+            self.queue_ua_event(node_id, data, self.frame_time());
+            self.shell_provider.request_redraw();
+        }
+        true
+    }
+
     pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
         let Some(node) = self.nodes.get_mut(node_id) else {
             return;

@@ -11,6 +11,7 @@ use blitz_traits::events::{
 };
 pub use driver::{EventDriver, EventHandler, NoopEventHandler};
 pub(crate) use ime::ImeComposition;
+pub(crate) use keyboard::{KeyScroll, PAGE_FRACTION};
 use keyboard::{KeyboardOrTextInputEvent, handle_before_input_event, handle_key_or_input_event};
 pub(crate) use pointer::DragMode;
 use pointer::{

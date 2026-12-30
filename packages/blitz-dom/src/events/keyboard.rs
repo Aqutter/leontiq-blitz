@@ -67,6 +67,15 @@ pub(crate) fn handle_key_or_input_event(
         }
     }
 
+    // LEONTIQ PATCH: keys which scroll
+    if let KeyboardOrTextInputEvent::KeyDown(key) | KeyboardOrTextInputEvent::KeyPress(key) = &event
+        && key.state.is_pressed()
+        && let Some(scroll) = KeyScroll::from_key(key)
+        && handle_scroll_key(doc, key, scroll, timestamp)
+    {
+        return;
+    }
+
     if let Some(node_id) = doc.focus_node_id {
         if target != node_id {
             return;
@@ -113,6 +122,111 @@ pub(crate) fn handle_key_or_input_event(
         }
     }
 }
+
+/// How far a key scrolls. The sign is the direction of the scroll offset.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyScroll {
+    LineX(f64),
+    LineY(f64),
+    Page(f64),
+    Document(f64),
+}
+
+impl KeyScroll {
+    fn from_key(event: &BlitzKeyEvent) -> Option<Self> {
+        let mods = event.modifiers & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
+        let shift = event.modifiers.contains(Modifiers::SHIFT);
+        let scroll = match &event.key {
+            Key::Character(c) if c == " " => Self::Page(if shift { -1.0 } else { 1.0 }),
+            Key::Named(NamedKey::PageUp) => Self::Page(-1.0),
+            Key::Named(NamedKey::PageDown) => Self::Page(1.0),
+            Key::Named(NamedKey::Home) => Self::Document(-1.0),
+            Key::Named(NamedKey::End) => Self::Document(1.0),
+            _ if shift => return None,
+            Key::Named(NamedKey::ArrowLeft) => Self::LineX(-1.0),
+            Key::Named(NamedKey::ArrowRight) => Self::LineX(1.0),
+            Key::Named(NamedKey::ArrowUp) => Self::LineY(-1.0),
+            Key::Named(NamedKey::ArrowDown) => Self::LineY(1.0),
+            _ => return None,
+        };
+        let allowed = match scroll {
+            Self::Document(_) => mods.is_empty() || mods == Modifiers::CONTROL,
+            _ => mods.is_empty(),
+        };
+        allowed.then_some(scroll)
+    }
+}
+
+/// Handle a scroll key, unless the focused control has its own use for it. Returns whether the
+/// key was handled.
+fn handle_scroll_key(
+    doc: &mut BaseDocument,
+    key: &BlitzKeyEvent,
+    scroll: KeyScroll,
+    timestamp: Timestamp,
+) -> bool {
+    let is_space = matches!(key.key, Key::Character(_));
+    if let Some(node_id) = doc.focus_node_id
+        && let Some(node) = doc.nodes.get(node_id)
+        && let Some(element) = node.element_data()
+    {
+        if let Some(input) = element.text_input_data() {
+            let KeyScroll::Page(direction) = scroll else {
+                return false;
+            };
+            if is_space {
+                return false;
+            }
+            if input.is_multiline {
+                // Move the caret by a page, which scrolls the text along with it
+                let height = node.final_layout().content_box_height() * PAGE_FRACTION as f32;
+                let line_height = input
+                    .editor
+                    .try_layout()
+                    .and_then(|layout| Some(layout.lines().next()?.metrics().line_height))
+                    .map_or(height, |line| line / input.editor.scale());
+                let lines = (height / line_height.max(1.0)).floor().max(1.0) as usize;
+                let shift = key.modifiers.contains(Modifiers::SHIFT);
+                doc.with_text_input(node_id, |mut driver| {
+                    for _ in 0..lines {
+                        match (direction < 0.0, shift) {
+                            (true, true) => driver.select_up(),
+                            (true, false) => driver.move_up(),
+                            (false, true) => driver.select_down(),
+                            (false, false) => driver.move_down(),
+                        }
+                    }
+                });
+                doc.clamp_text_input_scroll(node_id);
+                doc.shell_provider.request_redraw();
+                return true;
+            }
+        } else {
+            let tag = &element.name.local;
+            let is_input = *tag == local_name!("input");
+            let ty = element.attr(local_name!("type")).unwrap_or("");
+            // Space activates these controls, and the other keys change these controls' value
+            let has_own_use = if is_space {
+                is_input
+                    || *tag == local_name!("button")
+                    || *tag == local_name!("select")
+                    || *tag == local_name!("summary")
+            } else {
+                *tag == local_name!("select") || is_input && matches!(ty, "radio" | "range")
+            };
+            if has_own_use {
+                return false;
+            }
+        }
+    }
+    // As in Chrome: the focused element's scroller, or else that of the last click
+    let start = doc.focus_node_id.or(doc.mousedown_node_id);
+    doc.scroll_by_key(start, scroll, timestamp);
+    true
+}
+
+/// The part of a scroller's height that a page key scrolls, as in Chrome
+pub(crate) const PAGE_FRACTION: f64 = 0.875;
 
 pub(crate) fn handle_before_input_event(
     doc: &mut BaseDocument,
@@ -259,6 +373,7 @@ impl BaseDocument {
                 implicit_form_submission(self, node_id, timestamp);
             }
         }
+        self.flush_placeholder_shown(node_id);
     }
 }
 

@@ -355,6 +355,9 @@ impl DocumentMutator<'_> {
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
+        if matches!(name.expanded(), nsname!("placeholder") | nsname!("type")) {
+            element.flush_placeholder_state();
+        }
         element.presentational_hints.take();
         if node_is_in_document {
             devtools!(
@@ -383,6 +386,16 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("open") {
             element.flush_open_state();
+        }
+
+        if name.local == local_name!("placeholder") {
+            if let Some(input) = element.text_input_data_mut() {
+                input.set_placeholder(Some(value));
+                input.refresh_layouts(
+                    &mut self.doc.font_ctx.lock().unwrap(),
+                    &mut self.doc.layout_ctx,
+                );
+            }
         }
 
         let tag = &element.name.local;
@@ -420,6 +433,9 @@ impl DocumentMutator<'_> {
                             .queue_selectionchange(node_id, self.doc.frame_time());
                     }
                 }
+            }
+            if let Some(element) = self.doc.nodes[node_id].element_data_mut() {
+                element.flush_placeholder_state();
             }
             return;
         }
@@ -508,6 +524,9 @@ impl DocumentMutator<'_> {
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
+        if matches!(name.expanded(), nsname!("placeholder") | nsname!("type")) {
+            element.flush_placeholder_state();
+        }
         element.presentational_hints.take();
         self.mutations_occurred |= node_is_in_document;
         if node_is_in_document {
@@ -572,7 +591,18 @@ impl DocumentMutator<'_> {
                     selection_changed = input_data.selection_endpoints() != previous;
                 }
             }
+            element.flush_placeholder_state();
         }
+        if name.local == local_name!("placeholder") {
+            if let Some(input) = element.text_input_data_mut() {
+                input.set_placeholder(None);
+                input.refresh_layouts(
+                    &mut self.doc.font_ctx.lock().unwrap(),
+                    &mut self.doc.layout_ctx,
+                );
+            }
+        }
+
         let tag = &element.name.local;
         let attr = &name.local;
 

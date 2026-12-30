@@ -490,6 +490,7 @@ impl ElementData {
 
         data.flush_required_state();
         data.flush_open_state();
+        data.flush_placeholder_state();
 
         data
     }
@@ -547,6 +548,42 @@ impl ElementData {
 
         self.element_state.set(ElementState::REQUIRED, required);
         self.element_state.set(ElementState::OPTIONAL_, !required);
+    }
+
+    /// LEONTIQ PATCH: whether the `placeholder` is showing, for `:placeholder-shown`.
+    pub(crate) fn placeholder_is_shown(&self) -> bool {
+        if self
+            .attr(local_name!("placeholder"))
+            .is_none_or(|text| text.is_empty())
+        {
+            return false;
+        }
+        if let SpecialElementData::TextInput(input) = &self.special_data {
+            return input.editor.displayed_text().is_empty();
+        }
+        // The editor does not exist until the first layout
+        let supported = match self.name.expanded() {
+            nsname!(html:"textarea") => true,
+            nsname!(html:"input") => self.attr(local_name!("type")).is_none_or(|ty| {
+                ![
+                    "hidden", "range", "color", "submit", "image", "reset", "button", "checkbox",
+                    "radio", "file", "date", "month", "week", "time", "datetime-local",
+                ]
+                .iter()
+                .any(|name| ty.eq_ignore_ascii_case(name))
+            }),
+            _ => false,
+        };
+        supported
+            && self
+                .attr(local_name!("value"))
+                .is_none_or(|value| value.is_empty())
+    }
+
+    pub(crate) fn flush_placeholder_state(&mut self) {
+        let shown = self.placeholder_is_shown();
+        self.element_state
+            .set(ElementState::PLACEHOLDER_SHOWN, shown);
     }
 
     pub fn can_be_disabled(&self) -> bool {

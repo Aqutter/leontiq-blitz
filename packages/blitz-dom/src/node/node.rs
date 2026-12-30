@@ -1643,13 +1643,47 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
+        // LEONTIQ PATCH: all contents (not only line boxes) are clipped to the padding box on
+        // axes where overflow is not visible, matching `clipped_axes` in blitz-paint. The root
+        // element's overflow applies to the viewport instead.
+        let clips_point = !self.is_root_element()
+            && self.primary_styles().is_some_and(|style| {
+                let x = x - self.scroll_offset().x as f32;
+                let y = y - self.scroll_offset().y as f32;
+                (style.clone_overflow_x() != Overflow::Visible
+                    && (x < layout.border.left || x >= size.width - layout.border.right))
+                    || (style.clone_overflow_y() != Overflow::Visible
+                        && (y < layout.border.top || y >= size.height - layout.border.bottom))
+            });
+
+        // LEONTIQ PATCH: a child painted by this node is still clipped by the boxes it escaped
+        let escaped_clip_excludes = |child_id: NodeId| {
+            crate::escaped_clippers(self.tree(), self.id, child_id)
+                .into_iter()
+                .any(|(id, origin)| {
+                    let node = &self.tree()[id];
+                    let (x, y) = (x - origin.x, y - origin.y);
+                    let layout = node.final_layout();
+                    let (size, border) = (layout.size, layout.border);
+                    node.primary_styles().is_some_and(|style| {
+                        (style.clone_overflow_x() != Overflow::Visible
+                            && (x < border.left || x >= size.width - border.right))
+                            || (style.clone_overflow_y() != Overflow::Visible
+                                && (y < border.top || y >= size.height - border.bottom))
+                    })
+                })
+        };
+
         // Positive z_index hoisted children
-        if matches_hoisted_content {
+        if matches_hoisted_content && !clips_point {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
+                    if escaped_clip_excludes(hoisted_child.node_id) {
+                        continue;
+                    }
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
@@ -1662,6 +1696,9 @@ impl Node {
 
         // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
+            if clips_point {
+                break;
+            }
             let Some(child) = self.tree().get(*child_id) else {
                 continue;
             };
@@ -1681,6 +1718,9 @@ impl Node {
                     child_y -= viewport_scroll.y as f32;
                 }
             } else if let Some(offset) = child.lifted_paint_offset(self.id) {
+                if escaped_clip_excludes(*child_id) {
+                    continue;
+                }
                 child_x -= offset.x;
                 child_y -= offset.y;
             }
@@ -1690,12 +1730,15 @@ impl Node {
         }
 
         // Negative z_index hoisted children
-        if matches_hoisted_content {
+        if matches_hoisted_content && !clips_point {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
+                    if escaped_clip_excludes(hoisted_child.node_id) {
+                        continue;
+                    }
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
@@ -1705,16 +1748,6 @@ impl Node {
                 }
             }
         }
-
-        // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = self.primary_styles().is_some_and(|style| {
-            let x = x - self.scroll_offset().x as f32;
-            let y = y - self.scroll_offset().y as f32;
-            (style.clone_overflow_x() != Overflow::Visible
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
-        });
 
         // Inline children
         if self.flags.is_inline_root() {

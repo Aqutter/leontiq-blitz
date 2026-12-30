@@ -926,10 +926,13 @@ fn create_text_editor(
         .unwrap_or(parley::BaseDirection::Auto);
 
     let initial_text = if is_multiline {
-        node.text_content()
+        // LEONTIQ PATCH: the JS shim stores a textarea's `value` property in the attribute,
+        // which may happen before the editor exists (e.g. Vue's v-model on mount)
+        node.attr(local_name!("value")).map_or_else(|| node.text_content(), str::to_string)
     } else {
         node.attr(local_name!("value")).unwrap_or("").to_string()
     };
+    let placeholder = node.attr(local_name!("placeholder")).map(str::to_string);
     let is_focussed = node.is_focussed();
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
@@ -981,11 +984,22 @@ fn create_text_editor(
         .driver(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx)
         .set_masked(is_password);
 
+    // Rebuilt so that it picks up the styles above
+    text_input_data.set_placeholder(None);
+    text_input_data.set_placeholder(placeholder.as_deref());
+    if let Some(editor) = text_input_data.placeholder_mut() {
+        editor.set_alignment(alignment);
+        editor.set_base_direction(base_direction);
+    }
+
     // A single-line input never wraps, so its text is laid out now. A textarea's is laid out once
     // layout knows its width.
     if !is_multiline {
-        editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+        text_input_data
+            .refresh_layouts(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
     }
+    // A textarea's initial value comes from its children, which its element state did not see
+    doc.flush_placeholder_shown(input_element_id);
 }
 
 fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
